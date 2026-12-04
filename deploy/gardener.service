@@ -1,0 +1,26 @@
+[Unit]
+Description=Gardener – Sync-API (Express + SQLite)
+Documentation=https://github.com/HatchetMan111/Gardener-Proxmox
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=gardener
+Group=gardener
+WorkingDirectory=/opt/gardener/backend
+EnvironmentFile=/etc/gardener.env
+# /usr/bin/node ist bei apt-Nodejs UND NodeSource-Nodejs identisch.
+ExecStart=/usr/bin/node dist/index.js
+Restart=always
+RestartSec=3
+# Der Build braucht Luft; im Betrieb bleibt der Prozess klein.
+MemoryMax=1024M
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=yes
+ReadWritePaths=/opt/gardener/data
+
+[Install]
+WantedBy=multi-user.target
