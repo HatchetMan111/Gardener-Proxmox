@@ -166,6 +166,7 @@ case "$cmd" in
       export SYS_NGINX="$CTROOT/nginx"
       export SYS_APT="$CTROOT/etc/apt"
       export LOG_DIR="$CTROOT/log"
+      export NGINX_LOG_DIR="$CTROOT/nginxlog"
       # Push-Ziel im Mock liegt unter root/gardener-assets → passt zu ASSET_DIR.
       [ "${FAIL_INNER:-0}" = "1" ] && { echo "[FEHLER] simulierter Inner-Fehler"; exit 1; }
       set -o pipefail
@@ -268,10 +269,17 @@ chmod +x "$MOCKBIN/systemctl"
 
 cat > "$MOCKBIN/nginx" <<'MOCK'
 #!/bin/bash
+# nginx -t gibt ZWEI Zeilen aus; das Script prüft auf "syntax is ok".
 case "$1" in
   -v) echo "nginx version: nginx/1.26.3"; exit 0 ;;
-  -t) [ "${FAIL_NGINX:-0}" = "1" ] && { echo "nginx: [emerg] invalid configuration" >&2; exit 1; }
-      echo "nginx: configuration file test is successful"; exit 0 ;;
+  -t)
+    if [ "${FAIL_NGINX:-0}" = "1" ]; then
+      echo "nginx: [emerg] unknown directive \"proxy_pas\" in /etc/nginx/sites-available/gardener.conf:20" >&2
+      exit 1
+    fi
+    echo "nginx: the configuration file /tmp/x.conf syntax is ok"
+    echo "nginx: configuration file /tmp/x.conf test is successful"
+    exit 0 ;;
 esac
 exit 0
 MOCK
@@ -620,7 +628,7 @@ reset_state
 export FAIL_NGINX=1
 run_installer --yes
 check "bricht ab" test "$(rc_of)" != "0"
-check_grep "nginx-Fehler im Inner-Log" "nginx -t fehlgeschlagen"
+check_grep "nginx-Fehler im Inner-Log" "nginx-Config ungültig"
 
 title "Case 8: better-sqlite3 lädt nicht"
 reset_state
@@ -699,6 +707,57 @@ export TEMPLATE_13=1
 run_installer --yes
 check "Exit-Code 0" test "$(rc_of)" = "0"
 check_grep "Debian-13 gewählt" "debian-13-standard_13.1-1_amd64.tar.zst"
+
+# -----------------------------------------------------------------------------
+# Statische Vertrags-Prüfungen gegen das ECHTE deploy/inner.sh.
+# Der Harness ersetzt die Build-Blöcke durch Artefakte und kann diese Fehler
+# daher nicht dynamisch fangen – jede Zeile hier steht für einen Live-Bug im
+# echten Debian-13-CT (2026-12-07).
+# -----------------------------------------------------------------------------
+INNER="$REPO/deploy/inner.sh"
+
+title "Case 16: kein globales NODE_ENV=production vor dem Build"
+# Live-Bug: NODE_ENV=production ließ npm alle devDependencies auslassen
+# (373 statt 554 Pakete) → `tsc -b` kannte vite/typescript/vitest nicht.
+check_not_grep_static() { local d="$1" p="$2"; if grep -qF -- "$p" "$INNER"; then fail=$((fail+1)); red "$d"; else pass=$((pass+1)); green "$d"; fi; }
+check_grep_static() { local d="$1" p="$2"; if grep -qF -- "$p" "$INNER"; then pass=$((pass+1)); green "$d"; else fail=$((fail+1)); red "$d (fehlt: $p)"; fi; }
+
+check_not_grep_static "kein export NODE_ENV=production" "export NODE_ENV=production"
+check_grep_static "Frontend nutzt --include=dev" "npm ci --include=dev"
+check_grep_static "Frontend-Build setzt NODE_ENV=development" "NODE_ENV=development"
+
+title "Case 17: better-sqlite3-Prebuild statt node-gyp"
+# Live-Bug: npm ruft trotz gypfile:false `node-gyp rebuild` auf → braucht
+# Compiler, scheitert an fchown/EINVAL. --ignore-scripts nutzt den Prebuild.
+check_grep_static "Backend nutzt --ignore-scripts" "npm install --ignore-scripts"
+
+title "Case 18: nginx-postinst abgesichert"
+# Live-Bug: nginx-common postinst chownt /var/log/nginx + access/error.log;
+# scheitert das, bleibt dpkg "iF" und jeder weitere apt-Lauf bricht ab.
+check_grep_static "Log-Verzeichnis wird vorab angelegt" 'local dir="/var/log/nginx"'
+check_grep_static "statoverride für das Verzeichnis" 'dpkg-statoverride --add root adm 0755 "$dir"'
+check_grep_static "statoverride für access.log" 'dpkg-statoverride --add www-data adm 0640 "$dir/access.log"'
+
+title "Case 19: apt-Diagnose zeigt dpkg-Fehler"
+# Live-Bug: der alte Filter kannte nur "E:"/"Depends:"; dpkg-Fehler fielen
+# durch und der Nutzer sah nur Trigger-Zeilen (man-db, ca-certificates).
+check_grep_static "Fehlerblock-Funktion vorhanden" "show_apt_failure()"
+check_grep_static "Filter kennt dpkg: error" "dpkg: error"
+check_grep_static "Filter kennt chown:" "chown: "
+check_grep_static "Filter kennt subprocess returned error" "subprocess returned error"
+
+title "Case 20: Node 22 (Prebuild-Träger) statt Debian-Node 20"
+# Node 20 (ABI 115) hat KEIN better-sqlite3-Prebuild → Quellcode-Build nötig.
+check_grep_static "NodeSource node_22.x wird genutzt" "nodesource.com/node_22.x"
+check_grep_static "Prebuild-Begründung dokumentiert" "ABI 127"
+
+title "Case 21: PATH enthält /usr/sbin (nginx)"
+# Live-Bug: nginx liegt in /usr/sbin; fehlte im PATH → `command -v nginx`
+# falsch-negativ, Installer brach nach erfolgreicher Installation ab.
+check_grep_static "PATH ergänzt /usr/sbin" "/usr/sbin"
+
+title "Case 22: gnupg-Check auf gpg (Meta-Paket)"
+check_grep_static "Prüfung nutzt gpg" "for _bin in curl git nginx gpg;"
 
 printf '\n\033[1mErgebnis:\033[0m %d bestanden, %d fehlgeschlagen\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
