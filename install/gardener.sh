@@ -439,18 +439,23 @@ run_inner() {
   ensure_ct_running "$CTID"
   push_assets "$CTID"
 
+  # Live-Ausgabe ist Pflicht: der Build dauert Minuten (apt, npm ci, Vite).
+  # Früher ging die komplette Ausgabe in $SETUP_LOG – der Nutzer sah nach
+  # "Setup-Assets im CT abgelegt" minutenlang NICHTS und hielt es für einen
+  # Hänger (gemeldet aus CT 101). Jetzt: tee aufs Terminal UND ins Log.
   # Grube 14: pipefail im Inner, sonst maskiert tee einen Crash (Exit 0).
-  pct exec "$CTID" -- env \
+  info "Ausgabe des Container-Setups folgt live (apt → npm → Vite → nginx):"
+  if ! pct exec "$CTID" -- env \
       PORT="$APP_PORT" API_PORT="$API_PORT" APP_DIR="$APP_DIR" \
       APP_REPO="$APP_REPO" APP_REF="$APP_REF" RUN_USER="gardener" \
       ASSET_DIR="/root/gardener-assets" \
       AUTH_ENABLE="$AUTH_ENABLE" AUTH_USER="$AUTH_USER" AUTH_PASS="$AUTH_PASS" \
       bash -c 'set -o pipefail; bash /root/gardener-inner.sh 2>&1 | tee /var/log/gardener-inner.log' \
-      >>"$SETUP_LOG" 2>&1 || {
+      | tee "$SETUP_LOG"; then
     err "In-Container-Setup fehlgeschlagen. Letzte 40 Zeilen:"
     tail -n 40 "$SETUP_LOG" >&2 || true
     die "Setup im Container $CTID abgebrochen."
-  }
+  fi
   pct exec "$CTID" -- rm -f /root/gardener-inner.sh >/dev/null 2>&1 || true
 }
 

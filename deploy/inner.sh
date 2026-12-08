@@ -111,7 +111,8 @@ apt_run() {
   log "apt: $tag ..."
   # --force-confdef/confold: ohne sie kann dpkg bei geänderten Conffiles
   # interaktiv fragen und im pct-exec (kein TTY) stumm hängen.
-  if timeout 900 apt-get install -y -qq --no-install-recommends \
+  if run_with_heartbeat "apt: $tag" \
+      timeout 900 apt-get install -y -qq --no-install-recommends \
       -o APT::Sandbox::User=root -o DPkg::Lock::Timeout=120 \
       -o DPkg::Options::=--force-confdef -o DPkg::Options::=--force-confold \
       -o Acquire::http::Timeout=25 -o Acquire::https::Timeout=25 \
@@ -153,6 +154,42 @@ apt_repair() {
 }
 ok_apt() { log "OK: $*"; }
 
+# Zeigt bei langen, stummen Schritten (apt, npm ci) alle 15 s, dass gearbeitet
+# wird. Sonst ist ein laufender Build nicht von einem Hänger zu unterscheiden –
+# genau der Eindruck, der aus CT 101 gemeldet wurde ("hängt hier schon länger").
+# Grube 9: kein `pkill -f` (matcht die eigene Shell) – PID-basiert aufräumen.
+HB_PID=""
+# WICHTIG (Grube 1): die Funktion darf NIE mit einem fehlgeschlagenen Test
+# enden – unter `set -e` bricht der Aufrufer dann sofort ab. Deshalb ein
+# explizites `return 0` am Ende.
+hb_stop() {
+  if [ -n "${HB_PID:-}" ]; then
+    kill "$HB_PID" 2>/dev/null || true
+    wait "$HB_PID" 2>/dev/null || true
+    HB_PID=""
+  fi
+  return 0
+}
+trap 'hb_stop' EXIT
+
+run_with_heartbeat() {
+  local label="$1"; shift
+  local start=$SECONDS rc
+  hb_stop
+  ( _t0=$SECONDS; while :; do
+      sleep 15
+      printf '[%s]   ... %s läuft noch (%ds)\n' \
+        "$(date '+%H:%M:%S')" "$label" "$(( SECONDS - _t0 ))"
+    done ) &
+  HB_PID=$!
+  "$@"
+  rc=$?
+  hb_stop
+  local dur=$(( SECONDS - start ))
+  if [ "$dur" -ge 10 ]; then log "   $label fertig (${dur}s)"; fi
+  return "$rc"
+}
+
 # ---- Assets prüfen (vom Host gepusht) -------------------------------------
 for _f in gardener.service nginx-gardener.conf nginx-security-headers.conf; do
   [ -f "$ASSET_DIR/$_f" ] || { err "Asset fehlt: $ASSET_DIR/$_f (Host-Push unvollständig)."; exit 1; }
@@ -161,6 +198,7 @@ log "Deploy-Assets vollständig: $ASSET_DIR"
 
 # ---- Basis-Pakete ---------------------------------------------------------
 log "=== Basis-Pakete ==="
+log "apt: Basis-Pakete (nginx, gnupg, curl, git) ..."
 timeout 300 apt-get update -qq \
   -o APT::Sandbox::User=root \
   -o Acquire::http::Timeout=25 -o Acquire::https::Timeout=25 \
@@ -250,6 +288,7 @@ node22_ok() {
 
 if ! node22_ok; then
   log "Node 22 einrichten (NodeSource, Debian-Paket = baseline-sicher) ..."
+  log "apt: GPG-Key + NodeSource-Repo, dann nodejs 22 ..."
   mkdir -p "${SYS_APT}/keyrings"
   curl -fsSL --retry 3 --connect-timeout 20 --max-time 120 \
     https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \
@@ -422,10 +461,12 @@ fi
 
 # ---- Frontend bauen ------------------------------------------------------
 log "=== Frontend bauen (React 19 + Vite 8) ==="
+log "npm ci: ~550 Pakete (dauert 1–3 Minuten, Ausgabe folgt) ..."
 cd "$APP_DIR"
 NODE_ENV=development
 export NODE_OPTIONS="${NODE_OPTIONS:-} --max-old-space-size=1536"
-if ! timeout 1200 npm ci --include=dev --no-audit --no-fund >>"$APT_LOG" 2>&1; then
+if ! run_with_heartbeat "npm ci (Frontend)" \
+     timeout 1200 npm ci --include=dev --no-audit --no-fund >>"$APT_LOG" 2>&1; then
   warn "npm ci fehlgeschlagen – versuche npm install:"
   timeout 1200 npm install --include=dev --no-audit --no-fund --fetch-timeout=60000 --fetch-retries=3 \
     >>"$APT_LOG" 2>&1 || { err "npm install (Frontend) fehlgeschlagen."; tail -n 20 "$APT_LOG" >&2 || true; exit 1; }
@@ -442,7 +483,8 @@ if [ ! -d "$APP_DIR/node_modules/@typescript/typescript-linux-x64" ]; then
 fi
 
 log "npm run build (tsc -b && vite build) ..."
-if ! timeout 1200 npm run build >>"$APT_LOG" 2>&1; then
+if ! run_with_heartbeat "Vite-Build" \
+     timeout 1200 npm run build >>"$APT_LOG" 2>&1; then
   err "Frontend-Build fehlgeschlagen. Letzte Zeilen:"
   # Gezielt die Ursache statt der letzten npm-Notice-Zeilen
   grep -nE "error TS|Error:|error:|Cannot find|Unable to resolve|ENOSPC|out of memory" \
@@ -458,6 +500,7 @@ rm -rf "$APP_DIR/node_modules"
 
 # ---- Backend bauen -------------------------------------------------------
 log "=== Backend bauen (Express 5 + SQLite) ==="
+log "npm install (Backend, better-sqlite3-Prebuild) ..."
 cd "$APP_DIR/backend"
 # Backend braucht keine devDependencies für den Build (tsc kommt mit), aber
 # --ignore-scripts ist entscheidend (better-sqlite3-Prebuild statt node-gyp).
@@ -468,7 +511,8 @@ NODE_ENV=development
 # Compiler + Node-Header und scheitert in CTs typisch an fchown/EINVAL.
 # --ignore-scripts verhindert den Aufruf; der Prebuild wird direkt genutzt.
 # (Im echten Debian-13-Template verifiziert: 92 Pakete, 1 s, sqlite OK.)
-if ! timeout 1200 npm install --ignore-scripts --no-audit --no-fund >>"$APT_LOG" 2>&1; then
+if ! run_with_heartbeat "npm install (Backend)" \
+     timeout 1200 npm install --ignore-scripts --no-audit --no-fund >>"$APT_LOG" 2>&1; then
   warn "npm install --ignore-scripts fehlgeschlagen – Retry mit Build-Tools."
   timeout 600 apt-get install -y -qq --no-install-recommends -o APT::Sandbox::User=root \
     python3 make g++ >>"$APT_LOG" 2>&1 || true
@@ -483,7 +527,8 @@ fi
 # erst beim Service-Start auffallen (Segfault/Exit 139 ist schwer zu deuten).
 node -e 'const D=require("better-sqlite3"); const d=new D(":memory:"); d.exec("create table t(x)"); console.log("better-sqlite3 " + require("better-sqlite3/package.json").version + " OK")' \
   || { err "better-sqlite3 lädt nicht (Native-Build/Prebuild defekt)."; exit 1; }
-if ! timeout 600 npx tsc >>"$APT_LOG" 2>&1; then
+if ! run_with_heartbeat "tsc (Backend)" \
+     timeout 600 npx tsc >>"$APT_LOG" 2>&1; then
   err "Backend-tsc fehlgeschlagen. Letzte Zeilen:"
   tail -n 25 "$APT_LOG" >&2 || true
   exit 1
