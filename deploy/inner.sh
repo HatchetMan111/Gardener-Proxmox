@@ -88,19 +88,45 @@ show_apt_failure() {
   return 1
 }
 
+# Sind ALLE genannten Pakete wirklich konfiguriert? (dpkg-Status "ii")
+# apt-get liefert in Containern gelegentlich Exit != 0, obwohl jedes Paket
+# sauber konfiguriert wurde – z. B. wenn ein Trigger-Script (ca-certificates,
+# man-db, gpg-agent) mit einem Warn-Exit endet oder ein postinst auf ein
+# fehlendes Gerät trifft. Live gesehen: "Setting up nodejs … Processing
+# triggers for man-db" und keine einzige Fehlerzeile, trotzdem Exit 100.
+apt_pkgs_installed() {
+  local p st
+  for p in "$@"; do
+    # Nur "ii" (installiert + konfiguriert) zählt; "iU"/"iF" sind halbfertig.
+    st="$(dpkg-query -W -f='${db:Status-Abbrev}' "$p" 2>/dev/null || true)"
+    [ "${st:0:2}" = "ii" ] || return 1
+  done
+  return 0
+}
+
 apt_run() {
   local tag="$1"; shift
+  local pkgs=("$@")
   local log_start=$(( $(wc -l < "$APT_LOG" 2>/dev/null || echo 0) + 1 ))
   log "apt: $tag ..."
-  if ! timeout 900 apt-get install -y -qq --no-install-recommends \
+  # --force-confdef/confold: ohne sie kann dpkg bei geänderten Conffiles
+  # interaktiv fragen und im pct-exec (kein TTY) stumm hängen.
+  if timeout 900 apt-get install -y -qq --no-install-recommends \
       -o APT::Sandbox::User=root -o DPkg::Lock::Timeout=120 \
       -o DPkg::Options::=--force-confdef -o DPkg::Options::=--force-confold \
       -o Acquire::http::Timeout=25 -o Acquire::https::Timeout=25 \
-      -o Acquire::Retries=3 "$@" >>"$APT_LOG" 2>&1; then
-    show_apt_failure "$tag" "$log_start"
-    return 1
+      -o Acquire::Retries=3 "${pkgs[@]}" >>"$APT_LOG" 2>&1; then
+    return 0
   fi
-  return 0
+  # Exit != 0 heißt NICHT automatisch "fehlgeschlagen": den echten Zustand
+  # prüfen. Erst wenn Pakete wirklich fehlen/halb sind, ist es ein Fehler.
+  dpkg --configure -a >>"$APT_LOG" 2>&1 || true
+  if apt_pkgs_installed "${pkgs[@]}"; then
+    warn "apt meldete Exit != 0, aber alle Pakete sind konfiguriert (${tag}) – weiter."
+    return 0
+  fi
+  show_apt_failure "$tag" "$log_start"
+  return 1
 }
 
 # Repariert halb-konfigurierte Pakete (typisch nach abgebrochenem Lauf) und
@@ -232,9 +258,14 @@ if ! node22_ok; then
   echo "deb [signed-by=${SYS_APT}/keyrings/nodesource.asc] https://deb.nodesource.com/node_22.x nodistro main" \
     > "${SYS_APT}/sources.list.d/nodesource.list"
   timeout 300 apt-get update -qq -o APT::Sandbox::User=root >>"$APT_LOG" 2>&1 || true
-  apt_run "nodejs-22 (NodeSource)" nodejs \
-    || { err "NodeSource-Nodejs-Install fehlgeschlagen."; exit 1; }
-  apt_repair "nodejs-22" || true
+  apt_run "nodejs-22 (NodeSource)" nodejs || true
+  # Nicht dem apt-Exit vertrauen: das Binary muss da sein und >=22 liefern.
+  if ! node22_ok; then
+    err "Node 22 nach NodeSource-Install nicht aktiv (node: $(node -v 2>/dev/null || echo fehlt))."
+    err "Prüfen: dpkg -l nodejs ; node -v ; apt-get install -y nodejs"
+    show_apt_failure "nodejs-22 (NodeSource)"
+    exit 1
+  fi
 fi
 
 node_ok || {

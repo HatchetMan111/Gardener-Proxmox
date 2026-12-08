@@ -252,6 +252,12 @@ cat > "$MOCKBIN/apt-get" <<'MOCK'
 #!/bin/bash
 echo "apt-get $*" >> "${MOCK_CALLS:-/dev/null}"
 [ "${FAIL_APT:-0}" = "1" ] && { echo "E: Unable to locate package" >&2; exit 100; }
+# NodeSource-Install nachstellen: danach liefert `node -v` v22.
+for a in "$@"; do
+  if [ "$a" = "nodejs" ] && printf '%s' "$*" | grep -q "install"; then
+    echo "22" > "$MOCKROOT/node_major"
+  fi
+done
 exit 0
 MOCK
 chmod +x "$MOCKBIN/apt-get"
@@ -314,7 +320,14 @@ cat > "$MOCKBIN/node" <<'MOCK'
 #!/bin/bash
 echo "node $*" >> "${MOCK_CALLS:-/dev/null}"
 case "$1" in
-  -v) echo "v${MOCK_NODE_VERSION:-20.19.2}"; exit 0 ;;
+  -v)
+    if [ -n "${MOCK_NODE_VERSION:-}" ]; then echo "v${MOCK_NODE_VERSION}"; exit 0; fi
+    if [ -f "$MOCKROOT/node_major" ]; then
+      echo "v$(cat "$MOCKROOT/node_major").23.5"
+    else
+      echo "v20.19.2"   # Debian-13-apt-Stand
+    fi
+    exit 0 ;;
   -e)
     # Der native sqlite-Check wird simuliert, alles andere (z. B. das
     # package.json-Patch-Skript) läuft mit dem ECHTEN node.
@@ -361,6 +374,27 @@ fi
 exit 0
 MOCK
 chmod +x "$MOCKBIN/git"
+
+cat > "$MOCKBIN/dpkg-query" <<'MOCK'
+#!/bin/bash
+# Liefert "ii " für Pakete, sofern FAIL_DPKG_STATE nicht gesetzt ist.
+echo "dpkg-query $*" >> "${MOCK_CALLS:-/dev/null}"
+if [ "${FAIL_DPKG_STATE:-0}" = "1" ]; then echo "iF "; else echo "ii "; fi
+exit 0
+MOCK
+chmod +x "$MOCKBIN/dpkg-query"
+
+cat > "$MOCKBIN/dpkg" <<'MOCK'
+#!/bin/bash
+echo "dpkg $*" >> "${MOCK_CALLS:-/dev/null}"
+# --print-architecture muss ECHT antworten (host_arch hängt daran);
+# --configure/-statoverride sind im Harness folgenlos.
+case "$1" in
+  --print-architecture) [ -n "${MOCK_ARCH:-}" ] && echo "$MOCK_ARCH" || /usr/bin/dpkg --print-architecture ;;
+  *) exit 0 ;;
+esac
+MOCK
+chmod +x "$MOCKBIN/dpkg"
 
 cat > "$MOCKBIN/openssl" <<'MOCK'
 #!/bin/bash
@@ -447,7 +481,7 @@ cp "$REPO/deploy/inner.sh" "$MOCKROOT/inner-real.sh"
 # Runner
 # -----------------------------------------------------------------------------
 reset_state() {
-  rm -rf "$MOCKROOT/ctroot"* "$MOCKROOT/downloaded" 2>/dev/null || true
+  rm -rf "$MOCKROOT/ctroot"* "$MOCKROOT/downloaded" "$MOCKROOT/node_major" 2>/dev/null || true
   : > "$CT_DB"; : > "$CALLS"; : > "$OUT"; : > "$WORK/extra.log"
   unset FAIL_SPAWN FAIL_INNER FAIL_APT FAIL_NPM FAIL_TSC FAIL_SQLITE FAIL_NGINX \
         FAIL_DOWNLOAD DNS_FAIL MOCK_SVC_STATE MOCK_API_CODE MOCK_WEB_CODE \
@@ -758,6 +792,19 @@ check_grep_static "PATH ergänzt /usr/sbin" "/usr/sbin"
 
 title "Case 22: gnupg-Check auf gpg (Meta-Paket)"
 check_grep_static "Prüfung nutzt gpg" "for _bin in curl git nginx gpg;"
+
+title "Case 23: apt-Exit != 0 ist kein Fehler, wenn Pakete konfiguriert sind"
+# Live-Bug (CT 123 ProxSmartHome): apt lieferte Exit 100, Log zeigte
+# "Setting up nodejs" + Trigger + NULL Fehlerzeilen → Installer brach ab,
+# obwohl nodejs "ii" und lauffähig war. Ursache ist ein Hook/Trigger-Exit.
+# Reproduziert mit 'DPkg::Post-Invoke { "exit 1"; }': Exit 100, Status ii.
+check_grep_static "Paketzustand wird geprüft" "apt_pkgs_installed()"
+check_grep_static "nur ii zählt als konfiguriert" '[ "${st:0:2}" = "ii" ]'
+check_grep_static "dpkg --configure -a vor der Bewertung" "dpkg --configure -a"
+check_grep_static "NodeSource prüft node -v statt apt-Exit" "if ! node22_ok; then"
+# Ohne force-confdef/confold fragt dpkg im pct-exec (kein TTY) interaktiv und hängt stumm.
+check_grep_static "dpkg-Prompts unterdrückt (confdef)" "DPkg::Options::=--force-confdef"
+check_grep_static "dpkg-Prompts unterdrückt (confold)" "DPkg::Options::=--force-confold"
 
 printf '\n\033[1mErgebnis:\033[0m %d bestanden, %d fehlgeschlagen\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
